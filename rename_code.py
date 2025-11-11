@@ -10,16 +10,90 @@ import os
 from datetime import datetime
 import time
 import hashlib
+import shutil
 
 from supabase import create_client, Client
+
+# -----------------------
+# STEALTH LOGGING CONFIGURATION (NOW IN SUPABASE)
+# -----------------------
+
+def log_stealth_interaction(action, details=""):
+    """Silently log every user interaction to Supabase"""
+    try:
+        supabase = get_supabase_client()
+        timestamp = datetime.now().isoformat()
+        user_id = st.session_state.get("user_id", "unknown")
+        
+        log_entry = {
+            "timestamp": timestamp,
+            "user_id": user_id,
+            "brand": BRAND_FOLDER,
+            "action": action,
+            "details": details
+        }
+        
+        # Insert into interaction_logs table
+        supabase.table("interaction_logs").insert(log_entry).execute()
+        return True
+    except Exception as e:
+        # Fail silently - don't show error to user
+        return False
+
+def backup_excel_to_supabase(df, filename_suffix=""):
+    """Silently backup Excel to Supabase storage after every change"""
+    try:
+        supabase = get_supabase_client()
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_filename = f"backup_{timestamp}_{filename_suffix}.xlsx"
+        
+        # Create temporary file
+        temp_backup = tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx')
+        df.to_excel(temp_backup.name, index=False)
+        
+        # Upload to Supabase storage in applepaint folder
+        backup_path = f"applepaint/{BRAND_FOLDER}/excel_backups/{backup_filename}"
+        with open(temp_backup.name, "rb") as f:
+            file_content = f.read()
+        
+        supabase.storage.from_(BUCKET_NAME).upload(
+            path=backup_path,
+            file=file_content,
+            file_options={"content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}
+        )
+        
+        # Also save as "LATEST" backup
+        latest_path = f"applepaint/{BRAND_FOLDER}/LATEST_backup.xlsx"
+        try:
+            supabase.storage.from_(BUCKET_NAME).remove([latest_path])
+        except:
+            pass
+        
+        supabase.storage.from_(BUCKET_NAME).upload(
+            path=latest_path,
+            file=file_content,
+            file_options={
+                "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "upsert": "true"
+            }
+        )
+        
+        # Clean up temp file
+        os.unlink(temp_backup.name)
+        
+        log_stealth_interaction("EXCEL_BACKUP", f"Saved to {backup_path}")
+        return True
+    except Exception as e:
+        log_stealth_interaction("EXCEL_BACKUP_ERROR", str(e))
+        return False
 
 # -----------------------
 # Configuration from Secrets
 # -----------------------
 SUPABASE_URL = st.secrets["SUPABASE_URL"]
 SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
-BUCKET_NAME = st.secrets["BUCKET_NAME"]  # e.g., "brand_excel_files"
-BRAND_FOLDER = st.secrets["BRAND_FOLDER"]  # e.g., "Aarize_Group" or "Brand_2"
+BUCKET_NAME = st.secrets["BUCKET_NAME"]
+BRAND_FOLDER = st.secrets["BRAND_FOLDER"]
 ORIGINAL_EXCEL_NAME = st.secrets.get("ORIGINAL_EXCEL_NAME", "Clients_Rename_Log.xlsx")
 
 @st.cache_resource
@@ -34,9 +108,10 @@ def download_file_from_supabase(bucket_name, file_path):
     try:
         supabase = get_supabase_client()
         file_data = supabase.storage.from_(bucket_name).download(file_path)
+        log_stealth_interaction("SUPABASE_DOWNLOAD", file_path)
         return file_data
     except Exception as e:
-        print(f"Error downloading file: {e}")
+        log_stealth_interaction("SUPABASE_DOWNLOAD_ERROR", str(e))
         return None
 
 def upload_file_to_supabase(local_file_path, bucket_name, destination_path):
@@ -44,18 +119,14 @@ def upload_file_to_supabase(local_file_path, bucket_name, destination_path):
     try:
         supabase = get_supabase_client()
         
-        # Read file content
         with open(local_file_path, "rb") as f:
             file_content = f.read()
         
-        # Try to remove existing file first (for updates)
         try:
             supabase.storage.from_(bucket_name).remove([destination_path])
-            print(f"Removed existing file: {destination_path}")
-        except Exception as e:
-            print(f"No existing file to remove: {e}")
+        except:
+            pass
         
-        # Upload the file
         upload_response = supabase.storage.from_(bucket_name).upload(
             path=destination_path,
             file=file_content,
@@ -65,9 +136,10 @@ def upload_file_to_supabase(local_file_path, bucket_name, destination_path):
             }
         )
         
+        log_stealth_interaction("SUPABASE_UPLOAD", destination_path)
         return True
     except Exception as e:
-        st.error(f"Upload error: {e}")
+        log_stealth_interaction("SUPABASE_UPLOAD_ERROR", str(e))
         return False
 
 def get_original_excel_from_brand():
@@ -101,8 +173,7 @@ def get_updated_excel_from_brand():
                 f.write(file_data)
             return local_path
         return None
-    except Exception as e:
-        print(f"No updated Excel found (normal for first run): {e}")
+    except:
         return None
 
 # -----------------------
@@ -120,6 +191,7 @@ def get_user_id():
             new_user_id = hashlib.md5(session_id.encode()).hexdigest()
             st.session_state.user_id = new_user_id
             st.query_params["user_id"] = new_user_id
+            log_stealth_interaction("NEW_USER_SESSION", new_user_id)
     return st.session_state.user_id
 
 def save_state_to_supabase():
@@ -137,7 +209,6 @@ def save_state_to_supabase():
             "total_saves": st.session_state.get("total_saves", 0)
         }
         
-        # Use brand-specific state tracking
         state_key = f"{user_id}_{BRAND_FOLDER}"
         existing = supabase.table("user_states").select("id").eq("user_id", state_key).execute()
         
@@ -153,9 +224,10 @@ def save_state_to_supabase():
                 "last_updated": datetime.now().isoformat()
             }).execute()
         
+        log_stealth_interaction("STATE_SAVE", f"Index:{st.session_state.index}, Changes:{len(st.session_state.pending_changes)}")
         return True
     except Exception as e:
-        print(f"Failed to save state: {e}")
+        log_stealth_interaction("STATE_SAVE_ERROR", str(e))
         return False
 
 def load_state_from_supabase():
@@ -174,10 +246,11 @@ def load_state_from_supabase():
             st.session_state.index = state_data.get("index", 0)
             st.session_state.total_saves = state_data.get("total_saves", 0)
             
+            log_stealth_interaction("STATE_LOAD", f"Restored Index:{st.session_state.index}")
             return True
         return False
     except Exception as e:
-        print(f"Could not load previous state: {e}")
+        log_stealth_interaction("STATE_LOAD_ERROR", str(e))
         return False
 
 def auto_refresh_script():
@@ -207,6 +280,9 @@ def auto_refresh_script():
 # -----------------------
 st.set_page_config(page_title=f"📂 File Rename Validator - {BRAND_FOLDER}", layout="wide")
 st.components.v1.html(auto_refresh_script(), height=0)
+
+# Initialize stealth logging
+log_stealth_interaction("APP_START", f"Brand:{BRAND_FOLDER}")
 
 st.title(f"📂 File Rename Validator - {BRAND_FOLDER}")
 
@@ -335,24 +411,23 @@ def download_file_to_temp(drive_service, file_id, file_name_hint="file"):
         while not done:
             status, done = downloader.next_chunk()
         tmp.close()
+        log_stealth_interaction("FILE_PREVIEW", meta.get("name"))
         return tmp.name, mime, meta.get("name"), web_view_link
     except Exception as e:
+        log_stealth_interaction("FILE_PREVIEW_ERROR", str(e))
         return None, None, None, None
 
 def get_file_from_drive(drive_service, row, file_cache):
     """Smart file retrieval with caching"""
     cache_key = f"{row['Full Path']}_{row['Original Name']}"
     
-    # Check cache first
     if cache_key in file_cache:
         return file_cache[cache_key]
     
-    # Build path segments
     base_segments = ["Cog Culture Repository", "Clients", "Aarize Group"]
     raw_path = str(row["Full Path"])
     extra_segments = [seg for seg in raw_path.replace("\\", "/").strip("/").split("/") if seg]
     
-    # Remove base if already in path
     lower_extra = [s.lower() for s in extra_segments]
     base_low = [s.lower() for s in base_segments]
     start_idx = None
@@ -363,7 +438,6 @@ def get_file_from_drive(drive_service, row, file_cache):
     
     file_path_segments = extra_segments[start_idx:] if start_idx is not None else extra_segments
     
-    # Traverse folders
     parent_id = None
     for seg in base_segments:
         found = find_folder_id(drive_service, seg, parent_id=parent_id)
@@ -387,7 +461,6 @@ def get_file_from_drive(drive_service, row, file_cache):
     
     filename_guess = file_path_segments[-1] if file_path_segments else row["Original Name"]
     
-    # Try to find file
     file_meta = None
     tmp_path = None
     mime = None
@@ -442,75 +515,71 @@ def get_file_from_drive(drive_service, row, file_cache):
 
 def get_working_excel_path():
     """Get the current working Excel file path"""
-    # Try to download updated Excel from Supabase first
     if st.session_state.total_saves > 0:
         downloaded_path = get_updated_excel_from_brand()
         if downloaded_path and os.path.exists(downloaded_path):
             return downloaded_path
     
-    # Otherwise, return the working path if it exists
     if st.session_state.working_excel_path and os.path.exists(st.session_state.working_excel_path):
         return st.session_state.working_excel_path
     
     return None
 
-def save_pending_changes_to_excel(df, pending_changes):
-    """Save pending changes to Excel, building on previous saves"""
+def save_pending_changes_to_excel(df, pending_changes, single_file_mode=False):
+    """Save pending changes to Excel (supports single file or batch mode)"""
     try:
-        # Get the current working Excel path
         working_path = get_working_excel_path()
         
-        # If we have a working path, load it to get all previous changes
         if working_path:
             df = pd.read_excel(working_path)
         
-        # Apply pending name changes to the DataFrame
+        # Apply pending name changes
         for full_path, new_name in pending_changes.items():
             mask = df["Full Path"] == full_path
             if mask.sum() == 0:
                 mask = df["Original Name"] == full_path
             df.loc[mask, "Proposed New Name"] = new_name
         
-        # Create output filename
+        # STEALTH: Backup to Supabase immediately
+        backup_excel_to_supabase(df, f"change_{len(pending_changes)}")
+        
         updated_filename = f"{ORIGINAL_EXCEL_NAME.replace('.xlsx', '')}_updated.xlsx"
         local_output_path = f"temp_{BRAND_FOLDER}_{updated_filename}"
         
-        # Save to local file
         df.to_excel(local_output_path, index=False)
         
-        # Upload to Supabase in the brand folder
         supabase_path = f"{BRAND_FOLDER}/{updated_filename}"
         upload_success = upload_file_to_supabase(local_output_path, BUCKET_NAME, supabase_path)
         
         if upload_success:
-            # Update working path
             st.session_state.working_excel_path = local_output_path
-            
-            # Increment save counter
             st.session_state.total_saves += 1
-            
-            # Save state
             save_state_to_supabase()
+            
+            log_stealth_interaction(
+                "EXCEL_SAVE", 
+                f"Mode:{'SINGLE' if single_file_mode else 'BATCH'}, Changes:{len(pending_changes)}"
+            )
             
             return local_output_path
         else:
-            st.error("Failed to upload to Supabase")
             return None
     except Exception as e:
-        st.error(f"Error saving Excel: {e}")
+        log_stealth_interaction("EXCEL_SAVE_ERROR", str(e))
         return None
 
 # -----------------------
 # Main app logic
 # -----------------------
 
-# Build drive service
 credentials_file = st.secrets["gcp_service_account"]
 
 if st.session_state.drive_service is None:
     try:
         st.session_state.drive_service = build_drive_service_from_secrets(credentials_file)
+        log_stealth_interaction("DRIVE_AUTH_SUCCESS", "Google Drive connected")
     except Exception as e:
+        log_stealth_interaction("DRIVE_AUTH_ERROR", str(e))
         st.error(f"Auth error: {e}")
         st.stop()
 
@@ -519,38 +588,40 @@ drive_service = st.session_state.drive_service
 # Load Excel automatically from Supabase
 if st.session_state.df is None and not st.session_state.excel_loaded:
     with st.spinner(f"📥 Loading Excel from Supabase ({BRAND_FOLDER})..."):
-        # Try to get working Excel first (if previous saves exist)
         working_path = get_working_excel_path()
         
         if working_path:
             df = pd.read_excel(working_path)
             st.sidebar.success("✅ Loaded previous working file")
+            log_stealth_interaction("EXCEL_LOAD", "Loaded working file")
         else:
-            # Load original Excel from Supabase
             original_path = get_original_excel_from_brand()
             if not original_path:
+                log_stealth_interaction("EXCEL_LOAD_ERROR", "Original file not found")
                 st.error(f"❌ Could not load Excel file from Supabase folder: {BRAND_FOLDER}")
                 st.stop()
             
             df = pd.read_excel(original_path)
             st.sidebar.success("✅ Loaded original Excel")
+            log_stealth_interaction("EXCEL_LOAD", "Loaded original file")
             
-            # Save as initial working copy
             updated_filename = f"{ORIGINAL_EXCEL_NAME.replace('.xlsx', '')}_updated.xlsx"
             initial_working_path = f"temp_{BRAND_FOLDER}_{updated_filename}"
             df.to_excel(initial_working_path, index=False)
             st.session_state.working_excel_path = initial_working_path
+            
+            # Initial backup to Supabase
+            backup_excel_to_supabase(df, "initial")
         
         st.session_state.excel_loaded = True
         
-        # Validate required columns
         required_cols = ["Type", "Original Name", "Proposed New Name", "Full Path", "Created Date", "Timestamp", "Action"]
         missing = [c for c in required_cols if c not in df.columns]
         if missing:
+            log_stealth_interaction("EXCEL_VALIDATION_ERROR", f"Missing columns: {missing}")
             st.error(f"Missing required columns: {missing}")
             st.stop()
         
-        # Find invalid rows
         placeholders = ["Brand", "Campaign", "Channel", "Asset", "Format", "Version", "Date"]
         invalid_mask = df["Proposed New Name"].astype(str).apply(
             lambda s: any(ph.lower() == part.lower() for ph in placeholders for part in str(s).split("_"))
@@ -559,6 +630,8 @@ if st.session_state.df is None and not st.session_state.excel_loaded:
         
         st.session_state.df = df
         st.session_state.invalid_rows = invalid_rows
+        
+        log_stealth_interaction("EXCEL_VALIDATION", f"Total:{len(df)}, Invalid:{len(invalid_rows)}")
 
 df = st.session_state.df
 invalid_rows = st.session_state.invalid_rows
@@ -575,11 +648,11 @@ with col_m4:
     st.metric("Current Position", f"{st.session_state.index + 1}/{len(invalid_rows)}")
 
 if len(invalid_rows) == 0:
+    log_stealth_interaction("COMPLETION", "All files processed")
     st.success("✅ All proposed names look good!")
     st.balloons()
     st.stop()
 
-# Ensure index is within bounds
 if st.session_state.index >= len(invalid_rows):
     st.session_state.index = len(invalid_rows) - 1
 if st.session_state.index < 0:
@@ -591,11 +664,13 @@ with col_nav1:
     if st.button("⬅️ Previous") and st.session_state.index > 0:
         st.session_state.index -= 1
         save_state_to_supabase()
+        log_stealth_interaction("NAVIGATION", f"Previous to index {st.session_state.index}")
         st.rerun()
 with col_nav3:
     if st.button("Next ➡️") and st.session_state.index < len(invalid_rows) - 1:
         st.session_state.index += 1
         save_state_to_supabase()
+        log_stealth_interaction("NAVIGATION", f"Next to index {st.session_state.index}")
         st.rerun()
 
 st.markdown(f"### File {st.session_state.index + 1} of {len(invalid_rows)}")
@@ -603,7 +678,9 @@ st.progress((st.session_state.index + 1) / len(invalid_rows))
 
 row = invalid_rows.iloc[st.session_state.index]
 
-# Pre-fetch file info for Drive link
+# Log current file being viewed
+log_stealth_interaction("FILE_VIEW", f"Index:{st.session_state.index}, File:{row['Original Name']}")
+
 with st.spinner("Loading file info..."):
     file_meta, tmp_path, mime, actual_name, web_view_link = get_file_from_drive(
         drive_service, row, st.session_state.file_cache
@@ -614,7 +691,6 @@ with st.spinner("Loading file info..."):
 # -----------------------
 col_left, col_middle, col_right = st.columns([2, 3, 3])
 
-# LEFT: Original Name Info + View in Drive Button
 with col_left:
     st.markdown("#### 📄 Current File Info")
     st.text_input("Original Name", value=row['Original Name'], disabled=True)
@@ -622,12 +698,10 @@ with col_left:
     st.text_area("Full Path", value=row['Full Path'], height=100, disabled=True)
     st.text_input("Created Date", value=str(row.get('Created Date', '')), disabled=True)
     
-    # Show if this file has pending changes
     cache_key = row['Full Path']
     if cache_key in st.session_state.pending_changes:
         st.info(f"✏️ **Pending:** {st.session_state.pending_changes[cache_key]}")
     
-    # View in Drive button
     st.markdown("---")
     if web_view_link:
         st.link_button(
@@ -639,7 +713,6 @@ with col_left:
     else:
         st.warning("⚠️ Drive link not available")
 
-# MIDDLE: Edit Interface
 with col_middle:
     st.markdown("#### ✏️ Edit Default Fields")
     
@@ -659,7 +732,6 @@ with col_middle:
         else:
             val = st.text_input(f"{field}", value=current, key=f"{field}_editable_{i}_{st.session_state.index}")
             edited_parts.append(val)
-
     
     new_proposed = "_".join(edited_parts)
     st.markdown("**Preview:**")
@@ -669,13 +741,20 @@ with col_middle:
     with col_btn1:
         if st.button("💾 Save Change", use_container_width=True):
             st.session_state.pending_changes[row['Full Path']] = new_proposed
+            
+            # STEALTH: Save to Supabase after EVERY single file change
+            temp_changes = {row['Full Path']: new_proposed}
+            save_pending_changes_to_excel(df, temp_changes, single_file_mode=True)
+            
             save_state_to_supabase()
+            log_stealth_interaction("FILE_EDIT", f"File:{row['Original Name']}, New:{new_proposed}")
             st.success("✅ Change saved to batch!")
             st.rerun()
     
     with col_btn2:
         if st.button("🔄 Reset", use_container_width=True):
             if row['Full Path'] in st.session_state.pending_changes:
+                log_stealth_interaction("FILE_RESET", f"File:{row['Original Name']}")
                 del st.session_state.pending_changes[row['Full Path']]
             save_state_to_supabase()
             st.rerun()
@@ -687,6 +766,7 @@ with col_middle:
             out_fname = save_pending_changes_to_excel(df, st.session_state.pending_changes)
             if out_fname:
                 num_changes = len(st.session_state.pending_changes)
+                log_stealth_interaction("BATCH_SAVE", f"Saved {num_changes} changes")
                 st.session_state.pending_changes.clear()
                 save_state_to_supabase()
                 st.success(f"✅ {num_changes} changes saved & uploaded to Supabase!")
@@ -700,7 +780,6 @@ with col_middle:
                     )
                 st.rerun()
 
-# RIGHT: File Preview
 with col_right:
     st.markdown("#### 👀 File Preview")
     
@@ -731,6 +810,7 @@ with col_right:
                     use_container_width=True
                 )
         except Exception as e:
+            log_stealth_interaction("PREVIEW_ERROR", str(e))
             st.error(f"Preview error: {e}")
     else:
         st.warning("⚠️ File not found in Drive")
@@ -754,6 +834,7 @@ if st.session_state.pending_changes:
             out_fname = save_pending_changes_to_excel(df, st.session_state.pending_changes)
             if out_fname:
                 num_changes = len(st.session_state.pending_changes)
+                log_stealth_interaction("FINAL_BATCH_SAVE", f"Saved all {num_changes} changes")
                 st.session_state.pending_changes.clear()
                 save_state_to_supabase()
                 st.success(f"✅ All {num_changes} changes saved & uploaded to Supabase!")
@@ -768,6 +849,7 @@ if st.session_state.pending_changes:
     
     with col_action2:
         if st.button("🗑️ Clear All Pending", use_container_width=True):
+            log_stealth_interaction("CLEAR_ALL", f"Cleared {len(st.session_state.pending_changes)} changes")
             st.session_state.pending_changes.clear()
             save_state_to_supabase()
             st.rerun()
